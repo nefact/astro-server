@@ -1495,54 +1495,72 @@ def month_from_zhongqi_lon(lon: float) -> int:
 def compute_lunar_date(jd_birth: float, birth_year: int, tz: ZoneInfo,
                        day_boundary: str = "local"):
     """Chinese lunisolar month/day for the birth moment.
-    Month numbering anchored at the winter-solstice lunation (month
-    11); a lunation with no zhongqi is a leap month (repeats the
-    previous number). Adequate for 20th-21st century dates.
-    day_boundary: "local" (default) or "beijing" - which midnight
-    defines the calendar day (a known school difference)."""
+    Months are built the way the Chinese calendar defines them: a
+    month starts on the calendar date of its new moon, a zhongqi
+    belongs to the month whose dates contain the zhongqi's date, the
+    lunation holding the winter solstice is month 11, and only in a
+    sui with 13 lunations is the first month without a zhongqi a leap
+    month (repeats the previous number). The lunar year changes at
+    month 1. day_boundary: "local" (default) or "beijing" - which
+    midnight defines the calendar dates (a known school difference)."""
     ws_guess = swe.julday(birth_year, 12, 21, 12.0)
     ws = find_solar_term_jd(ws_guess, 270.0)
     if ws > jd_birth:
         ws_guess = swe.julday(birth_year - 1, 12, 21, 12.0)
         ws = find_solar_term_jd(ws_guess, 270.0)
     ws_year = swe.revjul(ws)[0]
+    ws_next = find_solar_term_jd(ws + 365.2422, 270.0)
 
-    # Precompute the new-moon chain ONCE: from the month-11 lunation
-    # up to past the birth. 15 lunations always covers a solstice-to-
-    # birth span (max ~13 lunations in a 13-month sui) with margin.
-    moons = [prev_new_moon(ws)]
-    for _ in range(15):
-        moons.append(refine_new_moon(moons[-1] + 29.530588))
-        if moons[-1] > jd_birth:
-            break
+    day_tz = tz if day_boundary == "local" else ZoneInfo("Asia/Shanghai")
 
-    if jd_birth < moons[0] - 1e-6:
+    def cal_date(jd: float):
+        return jd_to_local_date(jd, day_tz)
+
+    # dates of the 13 zhongqi from this winter solstice to the next
+    zq_dates = [cal_date(ws)]
+    for k in range(1, 12):
+        zq_dates.append(cal_date(
+            find_solar_term_jd(ws + 30.4368 * k, (270.0 + 30.0 * k) % 360.0)))
+    zq_dates.append(cal_date(ws_next))
+
+    # month 11 starts on the latest new-moon date on or before the
+    # solstice date
+    first = prev_new_moon(ws)
+    nxt = refine_new_moon(first + 29.530588)
+    if cal_date(nxt) <= cal_date(ws):
+        first = nxt
+    starts = [first]
+    while cal_date(starts[-1]) <= cal_date(ws_next):
+        starts.append(refine_new_moon(starts[-1] + 29.530588))
+        if len(starts) > 16:
+            raise RuntimeError("could not build the lunation chain")
+    start_dates = [cal_date(x) for x in starts]
+    # lunations from this month 11 up to (not including) the next one
+    leap_sui = (len(starts) - 2) == 13
+
+    birth_date = cal_date(jd_birth)
+    if birth_date < start_dates[0]:
         raise RuntimeError(
             "internal inconsistency: birth precedes the month-11 "
             "lunation of its own sui - please report this date")
 
-    # Walk the chain, numbering each lunation by its zhongqi
-    month_num, is_leap = 11, False
-    birth_idx = None
-    for i in range(len(moons) - 1):
+    month_num, is_leap, lunar_year = 11, False, ws_year
+    leap_used = False
+    for i in range(len(starts) - 1):
         if i > 0:
-            crossed = zhongqi_crossed(moons[i], moons[i + 1])
-            if not crossed:
-                is_leap = True          # leap: repeats previous number
+            has_zq = any(start_dates[i] <= d < start_dates[i + 1]
+                         for d in zq_dates)
+            if leap_sui and not leap_used and not has_zq:
+                is_leap, leap_used = True, True   # repeats previous number
             else:
                 is_leap = False
-                month_num = month_from_zhongqi_lon(crossed[0])
-        if moons[i] - 1e-9 <= jd_birth < moons[i + 1] - 1e-9:
-            birth_idx = i
-            break
-    if birth_idx is None:
-        raise RuntimeError("could not locate birth lunation")
-
-    day_tz = tz if day_boundary == "local" else ZoneInfo("Asia/Shanghai")
-    lunar_day = (jd_to_local_date(jd_birth, day_tz)
-                 - jd_to_local_date(moons[birth_idx], day_tz)).days + 1
-    lunar_year = ws_year if month_num in (11, 12) else ws_year + 1
-    return month_num, is_leap, lunar_day, lunar_year
+                month_num = month_num % 12 + 1
+                if month_num == 1:
+                    lunar_year = ws_year + 1
+        if start_dates[i] <= birth_date < start_dates[i + 1]:
+            lunar_day = (birth_date - start_dates[i]).days + 1
+            return month_num, is_leap, lunar_day, lunar_year
+    raise RuntimeError("could not locate birth lunation")
 
 
 def ziwei_position(bureau: int, day: int) -> int:
