@@ -1465,10 +1465,10 @@ def prev_new_moon(jd: float) -> float:
 
 def jd_to_local_date(jd: float, tz: ZoneInfo):
     y, m, d, h = swe.revjul(jd)
-    # timedelta carries the fractional hour at full precision - no
-    # truncation that could shift the date near midnight
+    # round to whole seconds: float noise (e.g. 23.9999999 h) must not
+    # push a birth at exactly 00:00 local time onto the previous date
     dt = (datetime(y, m, d, tzinfo=ZoneInfo("UTC"))
-          + timedelta(hours=float(h)))
+          + timedelta(seconds=round(float(h) * 3600)))
     return dt.astimezone(tz).date()
 
 
