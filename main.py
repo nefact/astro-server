@@ -1177,13 +1177,22 @@ BAZI_CONTROLS = {"Wood": "Earth", "Earth": "Water", "Water": "Fire",
 # The 12 "Jie" solar terms defining BaZi month boundaries, 30 degrees
 # apart in tropical solar longitude. Branch shown is fixed regardless
 # of year (Li Chun always starts the Yin month, etc).
+# Each longitude crossing needs a seed near its own Gregorian month.
+# The solver follows the shortest arc: sharing a February seed can
+# place summer/autumn terms in the preceding year.
 JIE_TERMS = [
-    ("Li Chun", 315.0, "Yin"), ("Jing Zhe", 345.0, "Mao"),
-    ("Qing Ming", 15.0, "Chen"), ("Li Xia", 45.0, "Si"),
-    ("Mang Zhong", 75.0, "Wu"), ("Xiao Shu", 105.0, "Wei"),
-    ("Li Qiu", 135.0, "Shen"), ("Bai Lu", 165.0, "You"),
-    ("Han Lu", 195.0, "Xu"), ("Li Dong", 225.0, "Hai"),
-    ("Da Xue", 255.0, "Zi"), ("Xiao Han", 285.0, "Chou"),
+    ("Xiao Han", 285.0, "Chou", 1, 5),
+    ("Li Chun", 315.0, "Yin", 2, 4),
+    ("Jing Zhe", 345.0, "Mao", 3, 6),
+    ("Qing Ming", 15.0, "Chen", 4, 5),
+    ("Li Xia", 45.0, "Si", 5, 6),
+    ("Mang Zhong", 75.0, "Wu", 6, 6),
+    ("Xiao Shu", 105.0, "Wei", 7, 7),
+    ("Li Qiu", 135.0, "Shen", 8, 8),
+    ("Bai Lu", 165.0, "You", 9, 8),
+    ("Han Lu", 195.0, "Xu", 10, 8),
+    ("Li Dong", 225.0, "Hai", 11, 7),
+    ("Da Xue", 255.0, "Zi", 12, 7),
 ]
 
 # Day-pillar epoch: 1900-01-31 (Gregorian) = Jia-Chen day, a commonly
@@ -1218,6 +1227,15 @@ def find_solar_term_jd(jd_guess: float, target_lon: float) -> float:
             break
         jd += diff / 0.9856
     return jd
+
+
+def bazi_jie_term(year: int, term: tuple[str, float, str, int, int]) -> tuple[str, str, float]:
+    name, lon, branch, month, day = term
+    seed = swe.julday(year, month, day, 12.0)
+    jd = find_solar_term_jd(seed, lon)
+    if not abs(jd - seed) <= 12:
+        raise RuntimeError(f"invalid solar term {name} for {year}")
+    return name, branch, jd
 
 
 def bazi_stem_branch(idx_stem: int, idx_branch: int) -> dict:
@@ -1275,25 +1293,19 @@ def bazi_chart(data: BaziRequest):
                         ut.hour + ut.minute / 60 + ut.second / 3600)
 
         # --- Year pillar (boundary = Li Chun of the Gregorian year) ---
-        li_chun_guess = swe.julday(data.year, 2, 4, 12.0)
-        li_chun_jd = find_solar_term_jd(li_chun_guess, 315.0)
+        this_year_terms = [bazi_jie_term(data.year, term) for term in JIE_TERMS]
+        li_chun_jd = next(jd for name, _, jd in this_year_terms if name == "Li Chun")
         bazi_year = data.year if jd >= li_chun_jd else data.year - 1
         year_stem_idx = (bazi_year - 4) % 10
         year_branch_idx = (bazi_year - 4) % 12
 
-        # --- Month pillar: bracket birth between consecutive Jie terms ---
-        this_year_terms = [
-            (name, branch, find_solar_term_jd(
-                swe.julday(data.year, 2, 4, 12.0), lon))
-            for name, lon, branch in JIE_TERMS
-        ]
-        prev_year_terms = [
-            (name, branch, find_solar_term_jd(
-                swe.julday(data.year - 1, 2, 4, 12.0), lon))
-            for name, lon, branch in JIE_TERMS
-        ]
-        all_terms = sorted(this_year_terms + prev_year_terms,
-                           key=lambda t: t[2])
+        # Include the neighbouring terms for births before January's Xiao Han
+        # or after December's Da Xue (also used for the luck start age).
+        all_terms = ([bazi_jie_term(data.year - 1, JIE_TERMS[-1])]
+                     + this_year_terms
+                     + [bazi_jie_term(data.year + 1, JIE_TERMS[0])])
+        if not all(left[2] < right[2] for left, right in zip(all_terms, all_terms[1:])):
+            raise RuntimeError("solar terms are not in chronological order")
 
         month_branch = None
         prev_term_jd = next_term_jd = None
