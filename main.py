@@ -1,3 +1,4 @@
+import hashlib
 import functools
 import glob
 import math
@@ -230,7 +231,16 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 EPHE_DIR = os.path.join(APP_DIR, "ephe")
 EPHE_CANDIDATES = (EPHE_DIR, APP_DIR)   # ./ephe folder or next to main.py
 EPHE_FILES = ("sepl_18.se1", "semo_18.se1")   # planets and Moon, 1800-2399
-EPHE_SOURCE = "https://raw.githubusercontent.com/aloistr/swisseph/master/ephe/"
+EPHE_SOURCE = "https://raw.githubusercontent.com/aloistr/swisseph/{}/ephe/"
+# Approved DE441 inputs for the 1800-2399 block. Preserve the pilot's exact bytes.
+EPHE_MANIFEST = {
+    "sepl_18.se1": ("cae9ecd4b201544d85e411aced17660932514d43",
+                    "ca1393ceab3a44fbc895887cf789c68819ae6a1cbc9b22225872dbe4ccd99a66"),
+    "semo_18.se1": ("cae9ecd4b201544d85e411aced17660932514d43",
+                    "1ca07bd67c24374d77226180c20a4f9996cba013697894810518e7eb582ca4f7"),
+    "seas_18.se1": ("4fc6c029332d8fbbf2915319d6696c318a57040b",
+                    "911a60ed2d706049dab426c03ebc58978fbef20ffd22f9ad957daa2a721e7d89"),
+}
 _EPHE_DOWNLOAD = {"state": "not started", "error": None}
 # Swiss Ephemeris keeps global state and set_ephe_path closes its open
 # files, so all calculations run one at a time under this lock.
@@ -244,27 +254,82 @@ def _ephe_files_present(folder: Optional[str]) -> bool:
         for f in EPHE_FILES)
 
 
+def _file_issue(folder, name):
+    try:
+        with open(os.path.join(folder, name), "rb") as stream:
+            digest = hashlib.sha256(stream.read(2_000_001)).hexdigest()
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "unreadable"
+    return None if digest == EPHE_MANIFEST[name][1] else "checksum_mismatch"
+
+
+def _western_dir():
+    explicit = os.environ.get("SE_EPHE_PATH")
+    if explicit:
+        return explicit
+    # Prefer a complete set, then a usable pair for date-only requests.
+    for names in (EPHE_MANIFEST, EPHE_FILES):
+        for folder in EPHE_CANDIDATES:
+            if all(not _file_issue(folder, n) for n in names):
+                return folder
+    return next((d for d in EPHE_CANDIDATES
+                 if any(os.path.exists(os.path.join(d, n)) for n in EPHE_MANIFEST)), EPHE_DIR)
+
+
+def _western_ready(folder, full):
+    """Call under _CALC_LOCK. Reference probe only, not a guarantee for other dates."""
+    names = tuple(EPHE_MANIFEST) if full else EPHE_FILES
+    issues = {n: issue for n in names if (issue := _file_issue(folder, n))}
+    if issues:
+        return {"ready": False, "issues": issues}
+    flags = {}
+    try:
+        swe.set_ephe_path(folder)
+        for name, body in zip(names, (swe.SUN, swe.MOON, swe.CHIRON)):
+            _, actual = swe.calc_ut(2451545.0, body, swe.FLG_SWIEPH)
+            flags[name] = actual
+            if actual & 7 != swe.FLG_SWIEPH:
+                issues[name] = "source_mismatch"
+    except swe.Error:
+        issues[name] = "swiss_error"
+    return {"ready": not issues, "issues": issues, "jd_ut": 2451545.0, "flags": flags}
+
+
+def western_readiness():
+    with _CALC_LOCK:
+        folder = _western_dir()
+        return {"DATE_ONLY": _western_ready(folder, False),
+                "EXACT": _western_ready(folder, True)}
+
+
 def _download_ephemeris():
-    """Fetch the official Swiss Ephemeris data files once at startup so
-    no manual upload is needed. Runs in the background; until it
-    finishes (or if it fails) Swiss Ephemeris uses its Moshier model."""
+    """One attempt at startup. Publish only complete, approved files."""
     import urllib.request
     try:
-        _EPHE_DOWNLOAD["state"] = "downloading"
-        os.makedirs(EPHE_DIR, exist_ok=True)
-        for name in EPHE_FILES:
-            target = os.path.join(EPHE_DIR, name)
-            if os.path.isfile(target) and os.path.getsize(target) > 100_000:
+        _EPHE_DOWNLOAD.update(state="downloading", error=None)
+        folder = _western_dir()
+        os.makedirs(folder, exist_ok=True)
+        for name, (revision, expected) in EPHE_MANIFEST.items():
+            if not _file_issue(folder, name):
                 continue
-            tmp = target + ".part"
-            with urllib.request.urlopen(EPHE_SOURCE + name, timeout=60) as r,                     open(tmp, "wb") as f:
-                f.write(r.read())
-            if os.path.getsize(tmp) < 100_000:
-                raise RuntimeError(f"{name}: downloaded file is too small")
-            os.replace(tmp, target)
+            url = EPHE_SOURCE.format(revision) + name
+            with urllib.request.urlopen(url, timeout=60) as response:
+                data = response.read(2_000_001)
+            if hashlib.sha256(data).hexdigest() != expected:
+                raise RuntimeError(f"{name}: checksum_mismatch")
+            with tempfile.TemporaryDirectory(dir=folder) as stage:
+                tmp = os.path.join(stage, name)
+                with open(tmp, "wb") as stream:
+                    stream.write(data)
+                with _CALC_LOCK:
+                    os.replace(tmp, os.path.join(folder, name))
+        if not western_readiness()["EXACT"]["ready"]:
+            raise RuntimeError("Swiss reference probe failed")
         _EPHE_DOWNLOAD["state"] = "done"
-    except Exception as e:
-        _EPHE_DOWNLOAD.update(state="failed", error=str(e))
+    except Exception as exc:
+        _EPHE_DOWNLOAD.update(state="failed", error=str(exc))
 
 
 def _local_ephe_dir() -> Optional[str]:
@@ -272,7 +337,7 @@ def _local_ephe_dir() -> Optional[str]:
 
 
 def start_ephemeris_download():
-    if os.environ.get("SE_EPHE_PATH") or _local_ephe_dir():
+    if os.environ.get("SE_EPHE_PATH") or western_readiness()["EXACT"]["ready"]:
         _EPHE_DOWNLOAD["state"] = "not needed"
         return
     threading.Thread(target=_download_ephemeris, daemon=True).start()
@@ -334,6 +399,14 @@ def with_engine(system_id: str, **metadata):
                 result = fn(*args, **kwargs)
                 if isinstance(result, dict):
                     result["engine"] = {**engine_info(system_id), **metadata}
+                    if "_western_checks" in result:
+                        scope, checks = result.pop("_western_checks")
+                        result["engine"]["ephemeris"] = {
+                            **result["engine"].get("ephemeris", {}),
+                            "backend": "Swiss Ephemeris data files",
+                            "ephe_path": _western_dir(),
+                            "scope": scope, "checks": checks,
+                        }
             return result
         return wrapper
     return deco
@@ -502,9 +575,47 @@ def chart_image_url(s: AstrologicalSubject, name: str) -> str:
     return f"{BASE_URL}/chart.svg?" + urllib.parse.urlencode(params)
 
 
+def _western_path(full=True):
+    folder = _western_dir()
+    report = _western_ready(folder, full)
+    if not report["ready"]:
+        raise HTTPException(503, detail={"code": "EPHEMERIS_UNAVAILABLE", **report})
+
+
+def _western_position(jd, body, flags, trace):
+    try:
+        pos, actual = swe.calc_ut(jd, body, flags)
+    except swe.Error as exc:
+        raise HTTPException(503, detail={"code": "EPHEMERIS_UNAVAILABLE"}) from exc
+    mask = swe.FLG_SWIEPH | swe.FLG_JPLEPH | swe.FLG_MOSEPH
+    if actual & mask != swe.FLG_SWIEPH:
+        raise HTTPException(503, detail={"code": "EPHEMERIS_SOURCE_MISMATCH",
+                                         "body": body, "returned_flags": actual})
+    trace.append({"jd_ut": jd, "body": body, "returned_flags": actual})
+    return pos
+
+
+class _WesternSubject(AstrologicalSubject):
+    # Kerykeion 4.26.3 resets the path in __init__ and discards calc_ut flags.
+    # Restore it under _CALC_LOCK and verify each published planetary longitude.
+    def _initialize_planets(self):
+        _western_path()
+        try:
+            super()._initialize_planets()
+        except swe.Error as exc:
+            raise HTTPException(503, detail={"code": "EPHEMERIS_UNAVAILABLE"}) from exc
+        self.source_checks = []
+        for body, key in enumerate(("sun", "moon", "mercury", "venus", "mars",
+                                    "jupiter", "saturn", "uranus", "neptune", "pluto")):
+            pos = _western_position(self.julian_day, body, self._iflag, self.source_checks)
+            if getattr(self, key).abs_pos != pos[0]:
+                raise HTTPException(503, detail={"code": "EPHEMERIS_POSITION_MISMATCH"})
+
+
 def build_response(s: AstrologicalSubject, name: str,
                    country_known: bool = True) -> dict:
     return {
+        "_western_checks": ("planet_longitude_recheck", s.source_checks),
         "location_check": {
             "resolved_city": s.city,
             # Coordinate input has no geocoding, so Kerykeion falls back
@@ -545,12 +656,15 @@ def natal_chart(data: BirthData):
     Always verify location_check in the response. If the resolved
     city or timezone is wrong, call /natal_chart_coords instead."""
     try:
-        s = AstrologicalSubject(
+        _western_path()  # Fail before geocoding if the source is unavailable.
+        s = _WesternSubject(
             data.name, data.year, data.month, data.day,
             data.hour, data.minute, data.city, data.nation,
             geonames_username=GEONAMES_USERNAME,
         )
         return build_response(s, data.name)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=422,
@@ -570,7 +684,7 @@ def natal_chart_coords(data: BirthDataCoords):
     try:
         resolve_civil_time(data.year, data.month, data.day, data.hour, data.minute,
                            ZoneInfo(data.tz_str))
-        s = AstrologicalSubject(
+        s = _WesternSubject(
             data.name, data.year, data.month, data.day,
             data.hour, data.minute,
             lat=data.lat, lng=data.lng, tz_str=data.tz_str,
@@ -592,14 +706,16 @@ def natal_chart_coords(data: BirthDataCoords):
 def natal_date_only(data: BirthDateOnly):
     """Return geocentric tropical Sun/Moon samples of a civil day only."""
     start, end, civil_day = date_only_bounds(data)
+    _western_path(full=False)
+    checks = []
     samples = []
     try:
         for label, instant in (
             ("day_start", start), ("last_whole_second_of_day", end - timedelta(seconds=1)),
         ):
             jd = utc_julian_day(instant)
-            sun, _ = swe.calc_ut(jd, swe.SUN, swe.FLG_SWIEPH)
-            moon, _ = swe.calc_ut(jd, swe.MOON, swe.FLG_SWIEPH)
+            sun = _western_position(jd, swe.SUN, swe.FLG_SWIEPH, checks)
+            moon = _western_position(jd, swe.MOON, swe.FLG_SWIEPH, checks)
             samples.append({
                 "sample": label,
                 "utc": instant.isoformat(),
@@ -615,7 +731,7 @@ def natal_date_only(data: BirthDateOnly):
         "exact_natal_degrees": "BLOCKED_UNKNOWN_BIRTH_TIME",
         "natal_aspects": "BLOCKED_UNKNOWN_BIRTH_TIME",
         "time_scoped_features": "BLOCKED_UNKNOWN_BIRTH_TIME",
-    }, samples=samples, sample_meaning=(
+    }, _western_checks=("sample_calculation", checks), samples=samples, sample_meaning=(
         "These are geocentric tropical longitude samples of the local civil day, "
         "not the person's natal coordinates, exhaustive ranges, or an interpolation."
     ), location_use="The IANA timezone defines the civil day; coordinates are not used "
@@ -640,7 +756,7 @@ def chart_svg(
         raise HTTPException(status_code=501, detail="Chart drawing unavailable.")
     try:
         resolve_civil_time(year, month, day, hour, minute, ZoneInfo(tz_str))
-        s = AstrologicalSubject(
+        s = _WesternSubject(
             name, year, month, day, hour, minute,
             lat=lat, lng=lng, tz_str=tz_str, city="", online=False,
         )
@@ -3132,6 +3248,7 @@ def systems():
     return {
         "server_version": SERVER_VERSION,
         "ephemeris": ephemeris_backend(),
+        "western_readiness": western_readiness(),
         "canon_17": ENGINES,
         "symbolic_layers_without_engine": SYMBOLIC_LAYERS,
         "note": ("Symbolic layers are interpretation only. A system "
