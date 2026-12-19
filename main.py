@@ -5,7 +5,7 @@ import os
 import tempfile
 import threading
 import urllib.parse
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -13,7 +13,7 @@ import swisseph as swe
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import HTMLResponse, Response
 from kerykeion import AstrologicalSubject
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 try:
     from kerykeion import KerykeionChartSVG
@@ -324,7 +324,7 @@ def engine_info(system_id: str) -> dict:
     return info
 
 
-def with_engine(system_id: str):
+def with_engine(system_id: str, **metadata):
     """Add the engine block to an endpoint's JSON response."""
     def deco(fn):
         @functools.wraps(fn)
@@ -333,7 +333,7 @@ def with_engine(system_id: str):
                 init_ephemeris()
                 result = fn(*args, **kwargs)
                 if isinstance(result, dict):
-                    result["engine"] = engine_info(system_id)
+                    result["engine"] = {**engine_info(system_id), **metadata}
             return result
         return wrapper
     return deco
@@ -367,6 +367,92 @@ def resolve_civil_time(year, month, day, hour, minute, zone, *, field="birth_tim
             if ambiguous else "This local clock time did not occur; check the input."
         ),
     })
+
+class BirthDateOnly(BaseModel):
+    """Explicit date-only inputs. A supplied clock is a validation error."""
+    model_config = ConfigDict(extra="forbid")
+    year: int = Field(ge=1000, le=2100, strict=True)
+    month: int = Field(ge=1, le=12, strict=True)
+    day: int = Field(ge=1, le=31, strict=True)
+    tz_str: str = Field(min_length=1, max_length=128)
+    lat: Optional[float] = Field(default=None, ge=-90, le=90, strict=True)
+    lng: Optional[float] = Field(default=None, ge=-180, le=180, strict=True)
+
+    @model_validator(mode="after")
+    def check_coordinate_pair(self):
+        if (self.lat is None) != (self.lng is None):
+            raise ValueError("Provide both coordinates or neither.")
+        return self
+
+
+_UTC = ZoneInfo("UTC")
+
+
+def date_only_bounds(data: BirthDateOnly):
+    """Resolve the local civil day's half-open UTC interval, not a birth instant.
+
+    A midnight gap/fold or large historical offset jump is rejected rather
+    than silently selecting an ambiguous boundary or a nearby day.
+    """
+    try:
+        day = date(data.year, data.month, data.day)
+    except ValueError:
+        raise HTTPException(422, detail={"code": "INVALID_CIVIL_DATE",
+                                        "field": "birth_date"})
+    try:
+        zone = ZoneInfo(data.tz_str)
+    except (KeyError, ValueError):
+        raise HTTPException(422, detail={"code": "INVALID_TIMEZONE",
+                                        "field": "tz_str"})
+    next_day = day + timedelta(days=1)
+    try:
+        start, end = (
+            resolve_civil_time(d.year, d.month, d.day, 0, 0, zone,
+                               field="birth_date").astimezone(_UTC)
+            for d in (day, next_day)
+        )
+    except HTTPException as exc:
+        raise HTTPException(422, detail={
+            "code": "UNRESOLVABLE_CIVIL_DAY",
+            "field": "birth_date",
+            "date": day.isoformat(),
+            "timezone": zone.key,
+            "boundary": exc.detail,
+            "message": "This date has a missing or ambiguous civil-day boundary.",
+        }) from exc
+    duration = (end - start).total_seconds()
+    if not 22 * 3600 <= duration <= 26 * 3600:
+        raise HTTPException(422, detail={
+            "code": "UNRESOLVABLE_CIVIL_DAY", "field": "birth_date",
+            "date": day.isoformat(), "timezone": zone.key,
+            "message": "This date has a large civil-time discontinuity.",
+        })
+    return start, end, {
+        "date": day.isoformat(),
+        "timezone": zone.key,
+        "start_utc_inclusive": start.isoformat(),
+        "end_utc_exclusive": end.isoformat(),
+        "duration_seconds": int(duration),
+    }
+
+
+def utc_julian_day(utc: datetime) -> float:
+    return swe.julday(
+        utc.year, utc.month, utc.day,
+        utc.hour + utc.minute / 60 + (utc.second + utc.microsecond / 1e6) / 3600,
+    )
+
+
+def date_only_response(system_id: str, civil_day: dict, availability: dict, **data):
+    return {
+        "system_id": system_id,
+        "status": "PRELIMINARY",
+        "birth_precision": "DATE_ONLY",
+        "civil_day": civil_day,
+        "availability": availability,
+        **data,
+    }
+
 
 class BirthData(BaseModel):
     name: str
@@ -495,6 +581,45 @@ def natal_chart_coords(data: BirthDataCoords):
         raise
     except Exception as e:
         raise HTTPException(status_code=422, detail=f"Calculation error: {e}")
+
+
+@app.post("/natal_date_only", dependencies=[Depends(verify_api_key)])
+@with_engine(
+    "western_natal", operations=["natal_date_only"],
+    engine=SE, method="Geocentric tropical Sun/Moon samples of a civil day",
+    status="preliminary", verification="Civil-day samples only; no birth instant is inferred.",
+)
+def natal_date_only(data: BirthDateOnly):
+    """Return geocentric tropical Sun/Moon samples of a civil day only."""
+    start, end, civil_day = date_only_bounds(data)
+    samples = []
+    try:
+        for label, instant in (
+            ("day_start", start), ("last_whole_second_of_day", end - timedelta(seconds=1)),
+        ):
+            jd = utc_julian_day(instant)
+            sun, _ = swe.calc_ut(jd, swe.SUN, swe.FLG_SWIEPH)
+            moon, _ = swe.calc_ut(jd, swe.MOON, swe.FLG_SWIEPH)
+            samples.append({
+                "sample": label,
+                "utc": instant.isoformat(),
+                "sun_longitude_deg": sun[0],
+                "moon_longitude_deg": moon[0],
+            })
+    except swe.Error as exc:
+        raise HTTPException(503, detail={"code": "EPHEMERIS_UNAVAILABLE"}) from exc
+    return date_only_response("SYS-01", civil_day, {
+        "sun_moon_civil_day_samples": "AVAILABLE",
+        "houses": "BLOCKED_UNKNOWN_BIRTH_TIME",
+        "angles": "BLOCKED_UNKNOWN_BIRTH_TIME",
+        "exact_natal_degrees": "BLOCKED_UNKNOWN_BIRTH_TIME",
+        "natal_aspects": "BLOCKED_UNKNOWN_BIRTH_TIME",
+        "time_scoped_features": "BLOCKED_UNKNOWN_BIRTH_TIME",
+    }, samples=samples, sample_meaning=(
+        "These are geocentric tropical longitude samples of the local civil day, "
+        "not the person's natal coordinates, exhaustive ranges, or an interpolation."
+    ), location_use="The IANA timezone defines the civil day; coordinates are not used "
+                     "for these geocentric samples.")
 
 
 @app.get("/chart.svg")
@@ -1302,6 +1427,65 @@ def bazi_ten_god(day_stem_idx: int, other_stem_idx: int) -> str:
 
 class BaziRequest(BirthDataCoords):
     gender: Optional[str] = Field(default=None, pattern="^(male|female)$")
+
+
+@app.post("/bazi_date_only", dependencies=[Depends(verify_api_key)])
+@with_engine(
+    "bazi", operations=["bazi_date_only"],
+    method="Li Chun year and Jie-term months, evaluated across a civil day",
+    status="preliminary", verification="No day, hour or luck pillars inferred.",
+)
+def bazi_date_only(data: BirthDateOnly):
+    """Compute invariant BaZi year/month pillars or paired solar-term alternatives."""
+    start, end, civil_day = date_only_bounds(data)
+    jd_start, jd_end = utc_julian_day(start), utc_julian_day(end)
+    try:
+        terms = ([bazi_jie_term(data.year - 1, JIE_TERMS[-1])]
+                 + [bazi_jie_term(data.year, term) for term in JIE_TERMS]
+                 + [bazi_jie_term(data.year + 1, JIE_TERMS[0])])
+        if (not all(left[2] < right[2] for left, right in zip(terms, terms[1:]))
+                or not terms[0][2] <= jd_start < jd_end <= terms[-1][2]):
+            raise RuntimeError("could not bracket the civil day with solar terms")
+        li_chun = next(jd for name, _, jd in terms if name == "Li Chun")
+        boundaries = [(name, jd) for name, _, jd in terms if jd_start < jd < jd_end]
+        pairs = []
+        for name, jd in [("civil_day_start", jd_start)] + boundaries:
+            bazi_year = data.year if jd >= li_chun else data.year - 1
+            year_stem_idx, year_branch_idx = (bazi_year - 4) % 10, (bazi_year - 4) % 12
+            branch = next(branch for _, branch, term_jd in reversed(terms) if term_jd <= jd)
+            month_branch_idx = BAZI_BRANCHES.index(branch)
+            month_stem_idx = (BAZI_FIVE_TIGER[year_stem_idx] + (month_branch_idx - 2) % 12) % 10
+            pairs.append({
+                "starting_at": name,
+                "start_utc_inclusive": (
+                    start if jd == jd_start else
+                    datetime(1970, 1, 1, tzinfo=_UTC) + timedelta(days=jd - 2440587.5)
+                ).isoformat(),
+                "year": bazi_stem_branch(year_stem_idx, year_branch_idx),
+                "month": bazi_stem_branch(month_stem_idx, month_branch_idx),
+            })
+    except (swe.Error, RuntimeError) as exc:
+        raise HTTPException(503, detail={"code": "SOLAR_TERMS_UNAVAILABLE"}) from exc
+    for index, pair in enumerate(pairs):
+        pair["end_utc_exclusive"] = (pairs[index + 1]["start_utc_inclusive"]
+                                     if index + 1 < len(pairs) else end.isoformat())
+    availability = {
+        "year": ("INVARIANT" if all(pair["year"] == pairs[0]["year"] for pair in pairs)
+                 else "SOLAR_TERM_ALTERNATIVES"),
+        "month": ("INVARIANT" if len(pairs) == 1 else "SOLAR_TERM_ALTERNATIVES"),
+        "day": "BLOCKED_UNKNOWN_BIRTH_TIME_AND_DAY_ROLLOVER_CONVENTION",
+        "hour": "BLOCKED_UNKNOWN_BIRTH_TIME",
+        "day_master": "BLOCKED_WITH_DAY_PILLAR",
+        "ten_gods": "BLOCKED_WITH_DAY_PILLAR",
+        "luck_pillars": "BLOCKED_UNKNOWN_BIRTH_TIME",
+    }
+    return date_only_response(
+        "SYS-04", civil_day, availability, year_month_pairs=pairs,
+        convention="Tropical solar terms computed by the BaZi solar-term engine; "
+                   "Li Chun starts the year and Jie terms start months. Term timestamps "
+                   "are computed boundaries, not birth times. Day is not returned: "
+                   "the 23:00 vs midnight rollover convention is unresolved.",
+    )
 
 
 @app.post("/bazi_chart", dependencies=[Depends(verify_api_key)])
@@ -2405,6 +2589,9 @@ PRED_ASPECTS = [("conjunction", 0.0, 3.0), ("sextile", 60.0, 2.0),
                 ("opposition", 180.0, 3.0)]
 PRED_BODIES = VEDIC_BODIES + [("true_node", swe.TRUE_NODE)]
 PRED_FAST_PROGRESSED = ("sun", "moon", "mercury", "venus", "mars")
+SOLAR_RETURN_PERIOD_DAYS = 365.2422
+# About 9 ms, matching the solar solver's 1e-7-degree stopping scale.
+SOLAR_RETURN_TOLERANCE_DAYS = 1e-7
 
 
 def pred_sign(lon: float) -> dict:
@@ -2468,6 +2655,20 @@ def pred_aspects(moving: dict, natal_points: dict, orb_scale: float,
     return sorted(found, key=lambda a: a["orb"])
 
 
+def most_recent_solar_return(jd_target: float, sun_natal: float) -> float:
+    # Seed at the actual UTC target instant, not its local calendar year.
+    # The shortest signed solar arc selects one of the two adjacent crossings.
+    jd_return = find_solar_term_jd(jd_target, sun_natal)
+    if jd_return - jd_target > SOLAR_RETURN_TOLERANCE_DAYS:
+        jd_return = find_solar_term_jd(
+            jd_return - SOLAR_RETURN_PERIOD_DAYS, sun_natal,
+        )
+        if jd_return - jd_target > SOLAR_RETURN_TOLERANCE_DAYS:
+            raise RuntimeError("Could not find a solar return at or before the target moment")
+    # For a numerically coincident crossing, never serialize a future moment.
+    return min(jd_return, jd_target)
+
+
 class PredictiveRequest(BirthDataCoords):
     target_date: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     target_time: str = Field(default="12:00", pattern=r"^\d{2}:\d{2}$")
@@ -2481,7 +2682,8 @@ class PredictiveRequest(BirthDataCoords):
 def predictive(data: PredictiveRequest):
     """Forecast layer for a target date: transits to the natal chart
     with orbs, houses and applying/separating, secondary progressions
-    with solar-arc angles, and the solar return of the target year.
+    with solar-arc angles, and the most recent solar return at or before
+    the target moment.
     Defaults: today at 12:00 in the birth timezone."""
     try:
         tz = ZoneInfo(data.tz_str)
@@ -2544,19 +2746,14 @@ def predictive(data: PredictiveRequest):
         prog_moving["ascendant"] = {"lon": (asc + arc) % 360.0, "speed": 0.0}
         prog_aspects = pred_aspects(prog_moving, natal_points, 1.0 / 3.0)
 
-        # --- solar return for the target year ---
+        # --- most recent solar return at or before the target moment ---
         sun_natal = natal["sun"]["lon"]
-        guess = swe.julday(ty, ut.month, min(ut.day, 28),
-                           ut.hour + ut.minute / 60)
-        jd_sr = find_solar_term_jd(guess, sun_natal)
-        if jd_sr > jd_t + 1:   # birthday later this year -> previous return
-            jd_sr = find_solar_term_jd(jd_sr - 365.2422, sun_natal)
+        jd_sr = most_recent_solar_return(jd_t, sun_natal)
         sr_lat = data.return_lat if data.return_lat is not None else data.lat
         sr_lng = data.return_lng if data.return_lng is not None else data.lng
         sr_cusps, sr_asc, sr_mc = pred_cusps(jd_sr, sr_lat, sr_lng)
         sr_pos = pred_positions(jd_sr)
-        y, mo, d, h = swe.revjul(jd_sr)
-        sr_utc = datetime(y, mo, d, tzinfo=ZoneInfo("UTC")) + timedelta(hours=float(h))
+        sr_utc = tut + timedelta(days=jd_sr - jd_t)
         sun_err = abs(((sr_pos["sun"]["lon"] - sun_natal + 180.0) % 360.0) - 180.0)
 
         return {
@@ -2567,7 +2764,7 @@ def predictive(data: PredictiveRequest):
                 "houses: Placidus. Progressed angles use the solar-arc "
                 "method. The solar return is the moment the Sun returns "
                 "to its exact natal longitude (error reported). The "
-                "most recent return before the target date is used."
+                "most recent return at or before the target moment is used."
             ),
             "confidence": {"level": "verified engine; new forecast module"},
             "target_moment": {"local": target_local.isoformat(),
