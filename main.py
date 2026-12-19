@@ -1,3 +1,4 @@
+import western
 import functools
 import glob
 import math
@@ -227,6 +228,7 @@ SYMBOLIC_LAYERS = ["Tarot readings", "Tree of Sephirot", "Chakras / energy",
                    "Ancestral and karmic scenarios", "Bon symbolic layer",
                    "Akashic records (metaphor)", "Star archetypes (metaphor)"]
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
+_LEGACY_PATH = os.environ.get("SE_EPHE_PATH") or os.environ.get("ASTRO_LEGACY_SWISS_PATH")
 EPHE_DIR = os.path.join(APP_DIR, "ephe")
 EPHE_CANDIDATES = (EPHE_DIR, APP_DIR)   # ./ephe folder or next to main.py
 EPHE_FILES = ("sepl_18.se1", "semo_18.se1")   # planets and Moon, 1800-2399
@@ -272,7 +274,7 @@ def _local_ephe_dir() -> Optional[str]:
 
 
 def start_ephemeris_download():
-    if os.environ.get("SE_EPHE_PATH") or _local_ephe_dir():
+    if _LEGACY_PATH or _local_ephe_dir():
         _EPHE_DOWNLOAD["state"] = "not needed"
         return
     threading.Thread(target=_download_ephemeris, daemon=True).start()
@@ -283,7 +285,7 @@ def init_ephemeris() -> Optional[str]:
     same ephemeris. Order: SE_EPHE_PATH, an ./ephe folder or the files
     next to main.py, Kerykeion's folder. Re-applied before every endpoint call, because
     Kerykeion resets the path whenever it builds a natal chart."""
-    path = os.environ.get("SE_EPHE_PATH") or _local_ephe_dir()
+    path = _LEGACY_PATH or _local_ephe_dir()
     if not path:
         try:
             import kerykeion as _k
@@ -312,6 +314,19 @@ def ephemeris_backend() -> dict:
     }
 
 
+def western_readiness():
+    with _CALC_LOCK:
+        try:
+            return {"EXACT": western.verify()}
+        except (RuntimeError, OSError, swe.Error):
+            return {"EXACT": {"ready": False}}
+        finally:
+            init_ephemeris()
+
+
+# Refuse startup before any request or legacy background work.
+if not western_readiness()["EXACT"]["ready"]:
+    raise RuntimeError("Western preflight failed. Use western.py build and western.py run")
 start_ephemeris_download()
 
 
@@ -331,9 +346,21 @@ def with_engine(system_id: str):
         def wrapper(*args, **kwargs):
             with _CALC_LOCK:
                 init_ephemeris()
-                result = fn(*args, **kwargs)
+                try:
+                    result = fn(*args, **kwargs)
+                finally:
+                    if system_id == "western_natal":
+                        init_ephemeris()
                 if isinstance(result, dict):
                     result["engine"] = engine_info(system_id)
+                    if "_western_checks" in result:
+                        scope, checks, source = result.pop("_western_checks")
+                        result["engine"]["ephemeris"] = {
+                            **result["engine"].get("ephemeris", {}),
+                            "backend": "Swiss Ephemeris data files",
+                            "ephe_path": source,
+                            "scope": scope, "checks": checks,
+                        }
             return result
         return wrapper
     return deco
@@ -391,9 +418,53 @@ def chart_image_url(s: AstrologicalSubject, name: str) -> str:
     return f"{BASE_URL}/chart.svg?" + urllib.parse.urlencode(params)
 
 
+def _western_position(jd, body, flags, trace):
+    try:
+        pos, actual = swe.calc_ut(jd, body, flags)
+    except swe.Error as exc:
+        raise HTTPException(503, detail={"code": "EPHEMERIS_UNAVAILABLE"}) from exc
+    mask = swe.FLG_SWIEPH | swe.FLG_JPLEPH | swe.FLG_MOSEPH
+    if actual & mask != swe.FLG_SWIEPH:
+        raise HTTPException(503, detail={"code": "EPHEMERIS_SOURCE_MISMATCH",
+                                         "body": body, "returned_flags": actual})
+    trace.append({"jd_ut": jd, "body": body, "returned_flags": actual})
+    return pos
+
+
+class _WesternSubject(AstrologicalSubject):
+    # Kerykeion 4.26.3 resets the path in __init__ and discards calc_ut flags.
+    # Restore it under _CALC_LOCK and verify each published planetary longitude.
+    def _initialize_planets(self):
+        # Use the actual UT instant, including local dates crossing the boundary.
+        historical = self.julian_day < swe.julday(1800, 1, 1, 0)
+        if historical:
+            self.source_dir = init_ephemeris()
+        else:
+            self.source_dir = str(western.BUNDLE)
+            try:
+                western.verify()
+            except (RuntimeError, OSError, swe.Error) as exc:
+                raise HTTPException(503, detail={"code": "EPHEMERIS_UNAVAILABLE"}) from exc
+        try:
+            super()._initialize_planets()
+            self.source_checks = []
+            for body, key in enumerate(("sun", "moon", "mercury", "venus", "mars",
+                                        "jupiter", "saturn", "uranus", "neptune", "pluto")):
+                pos = _western_position(self.julian_day, body, self._iflag, self.source_checks)
+                if getattr(self, key).abs_pos != pos[0]:
+                    raise HTTPException(503, detail={"code": "EPHEMERIS_POSITION_MISMATCH"})
+        except (swe.Error, HTTPException) as exc:
+            if historical:
+                raise HTTPException(422, detail={"code": "HISTORICAL_EPHEMERIS_UNAVAILABLE"}) from exc
+            if isinstance(exc, HTTPException):
+                raise
+            raise HTTPException(503, detail={"code": "EPHEMERIS_UNAVAILABLE"}) from exc
+
+
 def build_response(s: AstrologicalSubject, name: str,
                    country_known: bool = True) -> dict:
     return {
+        "_western_checks": ("planet_longitude_recheck", s.source_checks, s.source_dir),
         "location_check": {
             "resolved_city": s.city,
             # Coordinate input has no geocoding, so Kerykeion falls back
@@ -434,12 +505,14 @@ def natal_chart(data: BirthData):
     Always verify location_check in the response. If the resolved
     city or timezone is wrong, call /natal_chart_coords instead."""
     try:
-        s = AstrologicalSubject(
+        s = _WesternSubject(
             data.name, data.year, data.month, data.day,
             data.hour, data.minute, data.city, data.nation,
             geonames_username=GEONAMES_USERNAME,
         )
         return build_response(s, data.name)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=422,
@@ -457,13 +530,15 @@ def natal_chart_coords(data: BirthDataCoords):
     """Reliable calculation without geocoding: latitude, longitude
     and timezone are provided directly."""
     try:
-        s = AstrologicalSubject(
+        s = _WesternSubject(
             data.name, data.year, data.month, data.day,
             data.hour, data.minute,
             lat=data.lat, lng=data.lng, tz_str=data.tz_str,
             city=data.city, online=False,
         )
         return build_response(s, data.name, country_known=False)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=422, detail=f"Calculation error: {e}")
 
@@ -485,7 +560,7 @@ def chart_svg(
     if KerykeionChartSVG is None:
         raise HTTPException(status_code=501, detail="Chart drawing unavailable.")
     try:
-        s = AstrologicalSubject(
+        s = _WesternSubject(
             name, year, month, day, hour, minute,
             lat=lat, lng=lng, tz_str=tz_str, city="", online=False,
         )
@@ -2876,6 +2951,7 @@ def systems():
     return {
         "server_version": SERVER_VERSION,
         "ephemeris": ephemeris_backend(),
+        "western_readiness": western_readiness(),
         "canon_17": ENGINES,
         "symbolic_layers_without_engine": SYMBOLIC_LAYERS,
         "note": ("Symbolic layers are interpretation only. A system "
