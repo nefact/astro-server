@@ -343,6 +343,31 @@ def with_engine(system_id: str):
 # Input models
 # =====================================================
 
+def resolve_civil_time(year, month, day, hour, minute, zone, *, field="birth_time"):
+    """Require exactly one UTC instant for a wall-clock date/time."""
+    wall = datetime(year, month, day, hour, minute)
+    utc = ZoneInfo("UTC")
+    candidates = {}
+    for fold in (0, 1):
+        candidate = wall.replace(tzinfo=zone, fold=fold).astimezone(utc)
+        roundtrip = candidate.astimezone(zone)
+        if roundtrip.replace(tzinfo=None) == wall:
+            candidates[candidate] = roundtrip
+    if len(candidates) == 1:
+        return next(iter(candidates.values()))
+    ambiguous = bool(candidates)
+    raise HTTPException(status_code=422, detail={
+        "code": "AMBIGUOUS_LOCAL_TIME" if ambiguous else "NONEXISTENT_LOCAL_TIME",
+        "field": field,
+        "local_time": wall.isoformat(timespec="minutes"),
+        "timezone": zone.key,
+        "utc_candidates": [dt.isoformat() for dt in sorted(candidates)],
+        "message": (
+            "This local clock time maps to two UTC instants; do not choose one silently."
+            if ambiguous else "This local clock time did not occur; check the input."
+        ),
+    })
+
 class BirthData(BaseModel):
     name: str
     year: int = Field(ge=1000, le=2100)
@@ -457,6 +482,8 @@ def natal_chart_coords(data: BirthDataCoords):
     """Reliable calculation without geocoding: latitude, longitude
     and timezone are provided directly."""
     try:
+        resolve_civil_time(data.year, data.month, data.day, data.hour, data.minute,
+                           ZoneInfo(data.tz_str))
         s = AstrologicalSubject(
             data.name, data.year, data.month, data.day,
             data.hour, data.minute,
@@ -464,6 +491,8 @@ def natal_chart_coords(data: BirthDataCoords):
             city=data.city, online=False,
         )
         return build_response(s, data.name, country_known=False)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=422, detail=f"Calculation error: {e}")
 
@@ -485,6 +514,7 @@ def chart_svg(
     if KerykeionChartSVG is None:
         raise HTTPException(status_code=501, detail="Chart drawing unavailable.")
     try:
+        resolve_civil_time(year, month, day, hour, minute, ZoneInfo(tz_str))
         s = AstrologicalSubject(
             name, year, month, day, hour, minute,
             lat=lat, lng=lng, tz_str=tz_str, city="", online=False,
@@ -606,8 +636,8 @@ def compute_activations(data: BirthDataCoords):
             f"Unknown timezone '{data.tz_str}'. Use IANA format, "
             "e.g. 'Europe/Moscow', 'Asia/Shanghai' - not 'UTC+3'."
         )
-    local = datetime(data.year, data.month, data.day,
-                     data.hour, data.minute, tzinfo=tz)
+    local = resolve_civil_time(data.year, data.month, data.day,
+                               data.hour, data.minute, tz)
     ut = local.astimezone(ZoneInfo("UTC"))
     jd_birth = swe.julday(ut.year, ut.month, ut.day,
                           ut.hour + ut.minute / 60 + ut.second / 3600)
@@ -750,6 +780,8 @@ def human_design(data: BirthDataCoords):
     lat/lng/tz from location_check."""
     try:
         return compute_human_design(data)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=422,
                             detail=f"Human Design calculation error: {e}")
@@ -787,6 +819,8 @@ def gene_keys(data: BirthDataCoords):
                 "the symbolic/interpretive layer, not as РАСЧЁТ."
             ),
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=422,
                             detail=f"Gene Keys calculation error: {e}")
@@ -862,8 +896,8 @@ def astrocartography(data: AstroCartographyRequest):
             "e.g. 'Europe/Moscow' - not 'UTC+3'."
         ))
     try:
-        local = datetime(data.year, data.month, data.day,
-                         data.hour, data.minute, tzinfo=tz)
+        local = resolve_civil_time(data.year, data.month, data.day,
+                                   data.hour, data.minute, tz)
         ut = local.astimezone(ZoneInfo("UTC"))
         jd = swe.julday(ut.year, ut.month, ut.day,
                         ut.hour + ut.minute / 60 + ut.second / 3600)
@@ -1050,8 +1084,8 @@ def vedic_chart(data: BirthDataCoords):
             "e.g. 'Europe/Moscow' - not 'UTC+3'."
         ))
     try:
-        local = datetime(data.year, data.month, data.day,
-                         data.hour, data.minute, tzinfo=tz)
+        local = resolve_civil_time(data.year, data.month, data.day,
+                                   data.hour, data.minute, tz)
         ut = local.astimezone(ZoneInfo("UTC"))
         jd = swe.julday(ut.year, ut.month, ut.day,
                         ut.hour + ut.minute / 60 + ut.second / 3600)
@@ -1267,7 +1301,7 @@ def bazi_ten_god(day_stem_idx: int, other_stem_idx: int) -> str:
 
 
 class BaziRequest(BirthDataCoords):
-    gender: str = Field(default="male", pattern="^(male|female)$")
+    gender: Optional[str] = Field(default=None, pattern="^(male|female)$")
 
 
 @app.post("/bazi_chart", dependencies=[Depends(verify_api_key)])
@@ -1286,8 +1320,8 @@ def bazi_chart(data: BaziRequest):
             "e.g. 'Europe/Moscow' - not 'UTC+3'."
         ))
     try:
-        local = datetime(data.year, data.month, data.day,
-                         data.hour, data.minute, tzinfo=tz)
+        local = resolve_civil_time(data.year, data.month, data.day,
+                                   data.hour, data.minute, tz)
         ut = local.astimezone(ZoneInfo("UTC"))
         jd = swe.julday(ut.year, ut.month, ut.day,
                         ut.hour + ut.minute / 60 + ut.second / 3600)
@@ -1349,25 +1383,27 @@ def bazi_chart(data: BaziRequest):
             ]
 
         # --- Luck Pillars (Da Yun), 10-year periods ---
-        year_is_yang = BAZI_STEM_YANG[year_stem_idx]
-        male = (data.gender == "male")
-        forward = (year_is_yang and male) or (not year_is_yang and not male)
-        days_to_boundary = (next_term_jd - jd) if forward else (jd - prev_term_jd)
-        start_age_years = days_to_boundary / 3.0
+        luck_pillars = None
+        if data.gender is not None:
+            year_is_yang = BAZI_STEM_YANG[year_stem_idx]
+            male = (data.gender == "male")
+            forward = (year_is_yang and male) or (not year_is_yang and not male)
+            days_to_boundary = (next_term_jd - jd) if forward else (jd - prev_term_jd)
+            start_age_years = days_to_boundary / 3.0
 
-        luck_pillars = []
-        cur_stem, cur_branch = month_stem_idx, month_branch_idx
-        for i in range(8):
-            if forward:
-                cur_stem = (cur_stem + 1) % 10
-                cur_branch = (cur_branch + 1) % 12
-            else:
-                cur_stem = (cur_stem - 1) % 10
-                cur_branch = (cur_branch - 1) % 12
-            entry = bazi_stem_branch(cur_stem, cur_branch)
-            entry["start_age"] = round(start_age_years + i * 10, 2)
-            entry["ten_god_of_stem"] = bazi_ten_god(day_stem_idx, cur_stem)
-            luck_pillars.append(entry)
+            luck_pillars = []
+            cur_stem, cur_branch = month_stem_idx, month_branch_idx
+            for i in range(8):
+                if forward:
+                    cur_stem = (cur_stem + 1) % 10
+                    cur_branch = (cur_branch + 1) % 12
+                else:
+                    cur_stem = (cur_stem - 1) % 10
+                    cur_branch = (cur_branch - 1) % 12
+                entry = bazi_stem_branch(cur_stem, cur_branch)
+                entry["start_age"] = round(start_age_years + i * 10, 2)
+                entry["ten_god_of_stem"] = bazi_ten_god(day_stem_idx, cur_stem)
+                luck_pillars.append(entry)
 
         return {
             "verification_note": (
@@ -1385,14 +1421,16 @@ def bazi_chart(data: BaziRequest):
             ),
             "confidence": {
                 "natal_pillars": "verified against two calendar libraries",
-                "luck_pillar_sequence": "verified rule",
-                "luck_start_age": "convention-dependent, about weeks",
+                "luck_pillar_sequence": "verified rule" if luck_pillars is not None else None,
+                "luck_start_age": "convention-dependent, about weeks" if luck_pillars is not None else None,
             },
             "day_master": BAZI_STEMS[day_stem_idx],
             "day_master_element": BAZI_STEM_ELEMENT[day_stem_idx],
             "day_master_polarity": "Yang" if BAZI_STEM_YANG[day_stem_idx] else "Yin",
             "pillars": pillars,
             "luck_pillars": luck_pillars,
+            "luck_pillars_status": "COMPLETE" if luck_pillars is not None else "BLOCKED",
+            "luck_pillars_reason_code": None if luck_pillars is not None else "MISSING_GENDER",
         }
     except HTTPException:
         raise
@@ -1589,7 +1627,7 @@ def ziwei_position(bureau: int, day: int) -> int:
 
 
 class ZiweiRequest(BirthDataCoords):
-    gender: str = Field(default="male", pattern="^(male|female)$")
+    gender: Optional[str] = Field(default=None, pattern="^(male|female)$")
     day_boundary: str = Field(default="local", pattern="^(local|beijing)$")
 
 
@@ -1608,8 +1646,8 @@ def ziwei_chart(data: ZiweiRequest):
             "e.g. 'Europe/Moscow' - not 'UTC+3'."
         ))
     try:
-        local = datetime(data.year, data.month, data.day,
-                         data.hour, data.minute, tzinfo=tz)
+        local = resolve_civil_time(data.year, data.month, data.day,
+                                   data.hour, data.minute, tz)
         ut = local.astimezone(ZoneInfo("UTC"))
         jd = swe.julday(ut.year, ut.month, ut.day,
                         ut.hour + ut.minute / 60 + ut.second / 3600)
@@ -1670,17 +1708,19 @@ def ziwei_chart(data: ZiweiRequest):
                 "is_shen_palace": (b == shen),
             })
 
-        year_is_yang = BAZI_STEM_YANG[year_stem_idx]
-        male = (data.gender == "male")
-        forward = (year_is_yang and male) or (not year_is_yang and not male)
-        decades = []
-        for i in range(8):
-            b = (ming + i) % 12 if forward else (ming - i) % 12
-            decades.append({
-                "start_age": bureau + i * 10,
-                "end_age": bureau + i * 10 + 9,
-                "palace_branch": BAZI_BRANCHES[b],
-            })
+        decades = None
+        if data.gender is not None:
+            year_is_yang = BAZI_STEM_YANG[year_stem_idx]
+            male = (data.gender == "male")
+            forward = (year_is_yang and male) or (not year_is_yang and not male)
+            decades = []
+            for i in range(8):
+                b = (ming + i) % 12 if forward else (ming - i) % 12
+                decades.append({
+                    "start_age": bureau + i * 10,
+                    "end_age": bureau + i * 10 + 9,
+                    "palace_branch": BAZI_BRANCHES[b],
+                })
 
         return {
             "verification_note": (
@@ -1729,6 +1769,8 @@ def ziwei_chart(data: ZiweiRequest):
             },
             "palaces": palaces,
             "decade_periods": decades,
+            "decade_periods_status": "COMPLETE" if decades is not None else "BLOCKED",
+            "decade_periods_reason_code": None if decades is not None else "MISSING_GENDER",
         }
     except HTTPException:
         raise
@@ -1774,8 +1816,8 @@ def vedic_d7(data: BirthDataCoords):
             "e.g. 'Europe/Moscow' - not 'UTC+3'."
         ))
     try:
-        local = datetime(data.year, data.month, data.day,
-                         data.hour, data.minute, tzinfo=tz)
+        local = resolve_civil_time(data.year, data.month, data.day,
+                                   data.hour, data.minute, tz)
         ut = local.astimezone(ZoneInfo("UTC"))
         jd = swe.julday(ut.year, ut.month, ut.day,
                         ut.hour + ut.minute / 60 + ut.second / 3600)
@@ -2138,7 +2180,7 @@ def fs_period(year: int) -> int:
 
 
 class FengShuiRequest(BirthDataCoords):
-    gender: str = Field(default="male", pattern="^(male|female)$")
+    gender: Optional[str] = Field(default=None, pattern="^(male|female)$")
     target_year: Optional[int] = Field(default=None, ge=1900, le=2100)
 
 
@@ -2157,8 +2199,8 @@ def feng_shui(data: FengShuiRequest):
             "e.g. 'Europe/Moscow' - not 'UTC+3'."
         ))
     try:
-        local = datetime(data.year, data.month, data.day,
-                         data.hour, data.minute, tzinfo=tz)
+        local = resolve_civil_time(data.year, data.month, data.day,
+                                   data.hour, data.minute, tz)
         ut = local.astimezone(ZoneInfo("UTC"))
         jd = swe.julday(ut.year, ut.month, ut.day,
                         ut.hour + ut.minute / 60 + ut.second / 3600)
@@ -2168,14 +2210,21 @@ def feng_shui(data: FengShuiRequest):
             fs_year -= 1
 
         year_star = fs_year_star(fs_year)
-        s = fs_single(num_digit_sum(fs_year))
-        if data.gender == "male":
-            kua = 2 if year_star == 5 else year_star
-        else:
-            kua = fs_single(s + 4)
-            kua = 8 if kua == 5 else kua
-        dirs = FS_DIRECTIONS[kua]
-        group = "East" if kua in (1, 3, 4, 9) else "West"
+        kua_data = None
+        if data.gender is not None:
+            s = fs_single(num_digit_sum(fs_year))
+            if data.gender == "male":
+                kua = 2 if year_star == 5 else year_star
+            else:
+                kua = fs_single(s + 4)
+                kua = 8 if kua == 5 else kua
+            dirs = FS_DIRECTIONS[kua]
+            group = "East" if kua in (1, 3, 4, 9) else "West"
+            kua_data = {
+                "number": kua, "group": group,
+                "favourable": {FS_DIRECTION_NAMES[i]: dirs[i] for i in range(4)},
+                "unfavourable": {FS_DIRECTION_NAMES[i]: dirs[i] for i in range(4, 8)},
+            }
 
         month_index = int(((sun_lon - 315.0) % 360.0) // 30)  # 0 = Yin month
         start = {1: 8, 4: 8, 7: 8, 3: 5, 6: 5, 9: 5, 2: 2, 5: 2, 8: 2}[year_star]
@@ -2203,11 +2252,9 @@ def feng_shui(data: FengShuiRequest):
             ),
             "confidence": {"level": "exact arithmetic over solar-term year"},
             "feng_shui_birth_year": fs_year,
-            "kua": {
-                "number": kua, "group": group,
-                "favourable": {FS_DIRECTION_NAMES[i]: dirs[i] for i in range(4)},
-                "unfavourable": {FS_DIRECTION_NAMES[i]: dirs[i] for i in range(4, 8)},
-            },
+            "kua": kua_data,
+            "kua_status": "COMPLETE" if kua_data is not None else "BLOCKED",
+            "kua_reason_code": None if kua_data is not None else "MISSING_GENDER",
             "nine_star_ki": {
                 "year_star": FS_STAR_NAMES[year_star],
                 "month_star": FS_STAR_NAMES[month_star],
@@ -2299,8 +2346,8 @@ def iching_birth(data: IChingRequest):
             "e.g. 'Europe/Moscow' - not 'UTC+3'."
         ))
     try:
-        local = datetime(data.year, data.month, data.day,
-                         data.hour, data.minute, tzinfo=tz)
+        local = resolve_civil_time(data.year, data.month, data.day,
+                                   data.hour, data.minute, tz)
         ut = local.astimezone(ZoneInfo("UTC"))
         jd = swe.julday(ut.year, ut.month, ut.day,
                         ut.hour + ut.minute / 60 + ut.second / 3600)
@@ -2445,8 +2492,8 @@ def predictive(data: PredictiveRequest):
             "- not 'UTC+3'."
         ))
     try:
-        local = datetime(data.year, data.month, data.day,
-                         data.hour, data.minute, tzinfo=tz)
+        local = resolve_civil_time(data.year, data.month, data.day,
+                                   data.hour, data.minute, tz)
         ut = local.astimezone(ZoneInfo("UTC"))
         jd_birth = swe.julday(ut.year, ut.month, ut.day,
                               ut.hour + ut.minute / 60 + ut.second / 3600)
@@ -2457,7 +2504,7 @@ def predictive(data: PredictiveRequest):
             today = datetime.now(ttz)
             ty, tmo, tdy = today.year, today.month, today.day
         th, tmi = (int(x) for x in data.target_time.split(":"))
-        target_local = datetime(ty, tmo, tdy, th, tmi, tzinfo=ttz)
+        target_local = resolve_civil_time(ty, tmo, tdy, th, tmi, ttz, field="target_time")
         tut = target_local.astimezone(ZoneInfo("UTC"))
         jd_t = swe.julday(tut.year, tut.month, tut.day,
                           tut.hour + tut.minute / 60 + tut.second / 3600)
@@ -2619,8 +2666,8 @@ def qimen(data: QimenRequest):
             "e.g. 'Europe/Moscow' - not 'UTC+3'."
         ))
     try:
-        local = datetime(data.year, data.month, data.day,
-                         data.hour, data.minute, tzinfo=tz)
+        local = resolve_civil_time(data.year, data.month, data.day,
+                                   data.hour, data.minute, tz, field="question_time")
         ut = local.astimezone(ZoneInfo("UTC"))
         jd = swe.julday(ut.year, ut.month, ut.day,
                         ut.hour + ut.minute / 60 + ut.second / 3600)
